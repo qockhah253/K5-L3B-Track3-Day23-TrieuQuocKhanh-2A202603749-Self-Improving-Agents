@@ -1,8 +1,17 @@
+import shutil
 from pathlib import Path
+
+from harness.contracts import atomic_text, canonical
 
 # Cho sẵn trong harness/proposals.py: schema Proposal, bộ đọc JSON nghiêm ngặt và
 # hàm ghi diff cùng metadata. Nên đọc trước khi viết hai hàm bên dưới.
 from harness.proposals import Proposal, parse_proposal, write_candidate_record
+
+_EVENT_KEYS = ("suite", "passed", "attempt", "failed_tags")
+
+
+def _read_lf(path: Path) -> str:
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
 
 
 def build_reflection_prompt(clusters: list[dict], config_dir: Path, max_cards: int = 3) -> list[dict]:
@@ -19,7 +28,34 @@ def build_reflection_prompt(clusters: list[dict], config_dir: Path, max_cards: i
 
     Xem docs/GUIDE.md § CP3, docs/CONTRACTS.md § Proposer.
     """
-    raise NotImplementedError("TODO T3: build_reflection_prompt")
+    # Reject any non-dev cluster in the list, even one past the card cut, so val data never travels.
+    for cluster in clusters:
+        if cluster.get("split") != "dev" or any(
+                item.get("split", "dev") != "dev" for item in cluster.get("evidence", [])):
+            raise ValueError("Chỉ nhận cụm từ tập dev")
+
+    cards = []
+    for cluster in clusters[:max(0, min(3, max_cards))]:
+        events = []
+        for item in cluster.get("evidence", []):
+            event = item.get("event", {})
+            events.append({key: event[key] for key in _EVENT_KEYS if key in event})
+        cards.append({"key": cluster["key"], "count": len(cluster["task_ids"]), "events": events})
+
+    config_dir = Path(config_dir)
+    names = ["system_prompt.md"]
+    skills = config_dir / "skills"
+    if skills.is_dir():
+        names += sorted(path.relative_to(config_dir).as_posix() for path in skills.glob("*.md"))
+    names.append("memory.jsonl")
+    config = {name: _read_lf(config_dir / name) for name in names if (config_dir / name).is_file()}
+
+    system = ("You improve a bugfix agent by changing exactly one configuration file: its system prompt, one skill "
+              "file, or its memory. Each card summarises a repeated failure on development tasks. Reply with one JSON "
+              "object with keys change_type, target_file, content, target_cluster, hypothesis, predicted_delta_pp "
+              "and predicted_token_change_pct. Base every sentence you add on the cards and the current config only.")
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": canonical({"split": "dev", "cards": cards, "config": config})}]
 
 
 def make_candidate(proposal: Proposal, base_dir: Path, out_dir: Path) -> Path:
@@ -36,4 +72,37 @@ def make_candidate(proposal: Proposal, base_dir: Path, out_dir: Path) -> Path:
 
     Xem docs/GUIDE.md § CP3, docs/CONTRACTS.md § Proposer.
     """
-    raise NotImplementedError("TODO T3: make_candidate")
+    base_dir, out_dir = Path(base_dir), Path(out_dir)
+    if out_dir.exists():
+        raise ValueError("Thư mục ứng viên đã tồn tại")
+    target = proposal.target_file
+    allowed = {
+        "edit_prompt": target == "system_prompt.md",
+        "add_memory": target == "memory.jsonl",
+        "add_skill": (target.startswith("skills/") and target.endswith(".md")
+                      and target.count("/") == 1 and ".." not in target),
+    }
+    if not allowed.get(proposal.change_type):
+        raise ValueError("Đường dẫn đề xuất ngoài bề mặt")
+    existing = base_dir / target
+    if proposal.change_type == "add_skill" and existing.exists():
+        raise ValueError("Skill đã tồn tại")
+
+    before = _read_lf(existing) if existing.is_file() else ""
+    content = proposal.content.replace("\r\n", "\n")
+    if proposal.change_type == "add_memory":
+        separator = "" if not before or before.endswith("\n") else "\n"
+        after = before + separator + content.strip("\n") + "\n"
+    else:
+        after = content if content.endswith("\n") else content + "\n"
+    if after == before:
+        raise ValueError("Thay đổi rỗng")
+
+    try:
+        shutil.copytree(base_dir, out_dir)
+        atomic_text(out_dir / target, after)
+        write_candidate_record(out_dir, proposal, before, after)
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    return out_dir
