@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 
 
@@ -23,7 +24,21 @@ def load_dev_trace(path: str) -> list[dict]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Tác vụ và trace.
     """
-    raise NotImplementedError("TODO T1: load_dev_trace")
+    rows = []
+    with open(path, encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"JSON lỗi ở dòng {number}: {error}") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"Dòng {number} không phải object JSON")
+            if row.get("split") != "dev":
+                raise SplitError(f"Dòng {number} có split {row.get('split')!r}, cần 'dev'")
+            rows.append(row)
+    return rows
 
 
 def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
@@ -38,4 +53,32 @@ def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Hàm học viên.
     """
-    raise NotImplementedError("TODO T1: cluster_failures")
+    if min_size < 1:
+        raise ValueError("min_size phải >= 1")
+    for row in rows:
+        if row.get("split") != "dev":
+            raise SplitError(f"Row {row.get('task_id')!r} có split {row.get('split')!r}, cần 'dev'")
+
+    groups: dict[str, dict[str, list[dict]]] = {}
+    for row in rows:
+        tags = row.get("failed_tags") or []
+        if row.get("passed") or not tags:
+            continue
+        key = f"{row['family']}:{tags[0]}"
+        groups.setdefault(key, {}).setdefault(row["task_id"], []).append(row)
+
+    clusters = []
+    for key, by_task in groups.items():
+        task_ids = sorted(by_task)
+        evidence = []
+        for task_id in task_ids:
+            for row in by_task[task_id]:
+                # Prefer the failing test_result events: they show why the task failed.
+                events = [e for e in row.get("events", []) if e.get("type") == "test_result"]
+                failing = [e for e in events if not e.get("passed")]
+                for event in failing or events:
+                    evidence.append({"task_id": task_id, "split": "dev", "event": event})
+        if len(task_ids) >= min_size and len(evidence) >= 2:
+            clusters.append(Cluster(key=key, task_ids=task_ids, evidence=evidence))
+    clusters.sort(key=lambda c: (-len(c.task_ids), c.key))
+    return clusters
